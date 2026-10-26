@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The Mac's daily NightOwl run: analysis/morning.sh at 13:00. If the Mac is
+     asleep then, launchd runs it as soon as it wakes. Installed by
+     analysis/install-mac.sh, which fills in REPO and HOME. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.nightowl.morning</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>REPO/analysis/morning.sh</string></array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>13</integer><key>Minute</key><integer>0</integer></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StandardOutPath</key><string>HOME/NightOwl/morning.log</string>
+  <key>StandardErrorPath</key><string>HOME/NightOwl/morning.log</string>
+</dict>
+</plist>

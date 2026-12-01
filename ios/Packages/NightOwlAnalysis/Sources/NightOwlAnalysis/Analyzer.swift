@@ -54,13 +54,20 @@ public struct Analyzer: Sendable {
     /// With `checkpoints` (a folder), each file's results are saved there as they
     /// finish and reused by the next run, so a run that was cut short picks up
     /// at the file it stopped on instead of starting the night again.
+    ///
+    /// `trace(event, fields)` gets one event per file and stage with how long it
+    /// took (seconds), for the app's diagnostics log.
     public func analyze(night dir: URL, checkpoints: URL? = nil,
-                        progress: (@Sendable (String, Double) -> Void)? = nil) async throws -> Result {
+                        progress: (@Sendable (String, Double) -> Void)? = nil,
+                        trace: (@Sendable (String, [String: any Sendable]) -> Void)? = nil) async throws -> Result {
         let started = Date()
+        @Sendable func since(_ t: Date) -> Double { (Date().timeIntervalSince(t) * 1000).rounded() / 1000 }
         let saved = checkpoints.map(Checkpoints.init)
         let segments = try Recording.segments(in: dir)
         let chunks = segments.enumerated().flatMap { si, seg in seg.chunks.map { (si, seg.anchorMs, $0) } }
         let lanes = max(1, min(workers, chunks.count))
+        trace?("analyze.start", ["night": dir.lastPathComponent, "files": chunks.count, "lanes": lanes,
+                                 "units": "\(computeUnits.rawValue)", "checkpoints": checkpoints != nil])
 
         // pass 1: steady tones per file, then the night-wide ones added to each file
         // progress is one 0...1 across both passes; the hum pass is the quick one
@@ -68,16 +75,24 @@ public struct Analyzer: Sendable {
         let humsDone = Counter()
         let perFile = try await inLanes(chunks.count, lanes) { i in
             let c = chunks[i].2
+            let t0 = Date()
             let found: [Double]
             if let kept = saved?.tones(for: c) {
                 found = kept
+                trace?("hum.file", ["file": c.url.lastPathComponent, "i": i, "cached": true, "sec": since(t0)])
             } else {
-                found = Hum.findTones(try c.samples())
+                let samples = try c.samples()
+                let read = since(t0)
+                found = Hum.findTones(samples)
                 saved?.save(tones: found, for: c)
+                trace?("hum.file", ["file": c.url.lastPathComponent, "i": i, "cached": false,
+                                    "readSec": read, "sec": since(t0), "tones": found.count])
             }
             progress?("Finding steady hums", 0.15 * Double(humsDone.increment()) / Double(chunks.count))
             return found
         }
+        trace?("hum.done", ["sec": since(started)])
+        let listenStarted = Date()
         let common = Hum.nightTones(perFile)
         let tones = perFile.map { Hum.mergeTones($0, common) }
 
@@ -85,25 +100,36 @@ public struct Analyzer: Sendable {
         // 1 s window lies inside the file; keep its first and last second for
         // the frames that straddle the boundary with the file before
         let done = Counter()
-        let parts = try await inLanes(chunks.count, lanes, perLane: { LazyModel(computeUnits) }) { i, lane in
+        let parts = try await inLanes(chunks.count, lanes, perLane: { LazyModel(computeUnits, trace: trace) }) { i, lane in
             let model = { try lane.get() }
             let (_, anchor, c) = chunks[i]
             let part: Checkpoints.Part
+            let t0 = Date()
             if let kept = saved?.part(for: c, anchorMs: anchor, tones: tones[i]) {
                 part = kept
+                trace?("listen.file", ["file": c.url.lastPathComponent, "i": i, "cached": true, "sec": since(t0)])
             } else {
-                let clean = Hum.removeHum(try c.samples(), tones: tones[i])
+                let samples = try c.samples()
+                let read = since(t0)
+                let clean = Hum.removeHum(samples, tones: tones[i])
+                let dehum = since(t0) - read
                 let ends = Self.frameEnds(c).filter { $0 - Audio.window >= c.segmentOffset }
-                let frames = try Self.frames(ends: ends, buffer: clean, bufferStart: c.segmentOffset, anchorMs: anchor, model: model())
+                let m = try model()
+                let t1 = Date()
+                let frames = try Self.frames(ends: ends, buffer: clean, bufferStart: c.segmentOffset, anchorMs: anchor, model: m)
+                let yamnet = since(t1)
                 // hiss profile of the whole file, for cleaning the clips that start in it
                 part = Checkpoints.Part(frames: frames, head: Array(clean.prefix(Audio.window)),
                                         tail: Array(clean.suffix(Audio.window)), profile: Denoise.noiseProfile(clean))
                 saved?.save(part, for: c, anchorMs: anchor, tones: tones[i])
+                trace?("listen.file", ["file": c.url.lastPathComponent, "i": i, "cached": false, "frames": frames.count,
+                                       "readSec": read, "dehumSec": dehum, "yamnetSec": yamnet, "sec": since(t0)])
             }
             let n = done.increment()
             progress?("Listening for snores · file \(n) of \(chunks.count)", 0.15 + 0.85 * Double(n) / Double(chunks.count))
             return (part.frames, head: part.head, tail: part.tail, profile: part.profile)
         }
+        trace?("listen.done", ["sec": since(listenStarted)])
         let model = try YAMNet(computeUnits: computeUnits)
         var frames: [Frame] = []
         var segmentOfFrame: [Int] = []
@@ -129,6 +155,7 @@ public struct Analyzer: Sendable {
 
         let report = NightReport.make(dir: dir.lastPathComponent, segments: segments, frames: frames,
                                       bouts: Self.bouts(frames), gasps: Self.gasps(frames))
+        trace?("analyze.done", ["sec": since(started), "frames": frames.count, "score": report.score])
         return Result(report: report, frames: frames,
                       tonesPerFile: Dictionary(uniqueKeysWithValues: zip(chunks.map { $0.2.url.lastPathComponent }, tones)),
                       seconds: Date().timeIntervalSince(started),
@@ -241,10 +268,16 @@ public struct Analyzer: Sendable {
 final class LazyModel {
     private let units: MLComputeUnits
     private var model: YAMNet?
-    init(_ units: MLComputeUnits) { self.units = units }
+    private let trace: (@Sendable (String, [String: any Sendable]) -> Void)?
+    init(_ units: MLComputeUnits, trace: (@Sendable (String, [String: any Sendable]) -> Void)? = nil) {
+        self.units = units
+        self.trace = trace
+    }
     func get() throws -> YAMNet {
         if let model { return model }
+        let t0 = Date()
         let m = try YAMNet(computeUnits: units)
+        trace?("model.load", ["sec": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000])
         model = m
         return m
     }

@@ -121,6 +121,19 @@ public struct PiClient: Sendable {
         return nightDir
     }
 
+    /// Any endpoint, raw JSON in and out (the app's log uploads and remote commands).
+    public func raw(_ path: String, method: String = "GET", json body: Data? = nil, timeout: TimeInterval = 20) async throws -> Data {
+        var req = request(path, method: method)
+        req.timeoutInterval = timeout
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await call { try await session.data(for: req) }
+        try check(response, body: data)
+        return data
+    }
+
     // MARK: -
 
     private func fetch(night: String, file: File, to dest: URL, progress: @Sendable (Int64) -> Void) async throws {

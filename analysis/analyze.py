@@ -69,6 +69,9 @@ GASP_MIN_SCORE = 0.15
 GASP_MIN_ABOVE_FLOOR_DB = 6.0
 GASP_MERGE_MS = 5_000
 GASP_MAX = 10
+# A Gasp peak with Speech on both sides is a voiced sound (a yawn, a sigh,
+# talking), not a short breath: YAMNet scores the voiced frames as Speech.
+GASP_VOICED_SPEECH = 0.50
 
 # Faint snoring: frames YAMNet scores as snoring that the detector could not
 # count (too quiet relative to the mic's hiss). Grouped like the detector's
@@ -521,7 +524,7 @@ def _analyze(segments: list[Segment], night_dir: Path, out_dir: Path, clean_leve
 
 
 def find_gasps(rows) -> list[dict]:
-    gi = 7 + WATCH.index("Gasp")
+    gi, spi = 7 + WATCH.index("Gasp"), 7 + WATCH.index("Speech")
     hits = [(r[0], r[gi]) for r in rows if r[gi] >= GASP_MIN_SCORE and r[1] >= r[3] + GASP_MIN_ABOVE_FLOOR_DB]
     groups: list[list] = []
     for t, s in hits:
@@ -529,7 +532,13 @@ def find_gasps(rows) -> list[dict]:
             groups[-1].append((t, s))
         else:
             groups.append([(t, s)])
-    best = sorted((max(g, key=lambda x: x[1]) for g in groups), key=lambda x: -x[1])[:GASP_MAX]
+    speech = {r[0]: r[spi] for r in rows}
+
+    def voiced(t):   # the frames just before and just after both sound like Speech
+        return all(speech.get(t + d, 0.0) >= GASP_VOICED_SPEECH for d in (-DetectorParams.HOP_MS, DetectorParams.HOP_MS))
+
+    peaks = [max(g, key=lambda x: x[1]) for g in groups]
+    best = sorted((p for p in peaks if not voiced(p[0])), key=lambda x: -x[1])[:GASP_MAX]
     return [{"tMs": int(t), "score": round(float(s), 2)} for t, s in sorted(best)]
 
 

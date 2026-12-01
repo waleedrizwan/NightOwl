@@ -30,6 +30,9 @@ public struct Analyzer: Sendable {
     static let nfInit = -60.0, nfRisePerFrame = 0.05, nfLo = -80.0, nfHi = -30.0
     static let aiMinSounds = 4
     static let gaspMinScore: Float = 0.15, gaspMinAboveFloorDb = 6.0, gaspMergeMs = 5_000, gaspMax = 10
+    /// A Gasp peak with Speech on both sides is a voiced sound (a yawn, a sigh,
+    /// talking), not a short breath: YAMNet scores the voiced frames as Speech.
+    static let gaspVoicedSpeech: Float = 0.50
     static let binMs = 300_000
 
     public var workers: Int
@@ -229,7 +232,11 @@ public struct Analyzer: Sendable {
             if let g = groups.last, f.tMs - g.last!.t <= gaspMergeMs { groups[groups.count - 1].append((f.tMs, f.gasp)) }
             else { groups.append([(f.tMs, f.gasp)]) }
         }
-        let best = groups.map { g in g.reduce(g[0]) { $1.s > $0.s ? $1 : $0 } }
+        let speech = Dictionary(frames.map { ($0.tMs, $0.speech) }, uniquingKeysWith: { a, _ in a })
+        func voiced(_ t: Int) -> Bool {   // the frames just before and just after both sound like Speech
+            [-hopMs, hopMs].allSatisfy { (speech[t + $0] ?? 0) >= gaspVoicedSpeech }
+        }
+        let best = groups.map { g in g.reduce(g[0]) { $1.s > $0.s ? $1 : $0 } }.filter { !voiced($0.t) }
         let top = best.enumerated().sorted { $0.element.s != $1.element.s ? $0.element.s > $1.element.s : $0.offset < $1.offset }
             .prefix(gaspMax).map(\.element)
         return top.sorted { $0.t < $1.t }.map { Gasp(tMs: $0.t, score: round2(Double($0.s))) }

@@ -1,14 +1,19 @@
 import Accelerate
 import Foundation
 
-/// The mic's steady hiss, measured and gated out for listening (denoise.py
-/// noise_profile / denoise / boost). Per frequency bin:
+/// The mic's steady hiss, measured and taken out for listening (denoise.py
+/// noise_profile / denoise / boost): a decision-directed Wiener filter. Per frequency bin:
 ///
-///     noise[f]   = 20th percentile of |STFT| over time (breaths are brief; hiss is always there)
-///     mask[t, f] = soft step from 0 to 1 as |STFT| rises from 1.5x to 3x noise[f]
+///     noise[f]  = mean hiss power, 4.48 x the square of the 20th percentile of |STFT|
+///     post[t,f] = |STFT|^2 / noise[f]: how far this frame stands above the hiss
+///     prio[t,f] = alpha * G[t-1,f]^2 * post[t-1,f] + (1 - alpha) * max(post[t,f] - 1, 0)
+///     G[t,f]    = max(prio / (1 + prio), floor)
 ///
-/// The mask is smoothed over 3 frames and 5 bins and floored at -24 dB.
-/// Detection never uses this: it's only for the clips.
+/// Leaning on the previous frame keeps the gain steady on plain hiss (a smooth,
+/// quieter hiss between snores instead of a twinkle), and the -12 dB floor
+/// means nothing is turned down by more than that, so a quiet breath stays
+/// audible relative to the hiss around it. Detection never uses this: it's
+/// only for the clips.
 ///
 /// Both run frame by frame (a 1024-sample window every 256 samples), so a long
 /// clip needs no full-length spectrogram: a 33-minute bout would otherwise
@@ -17,8 +22,10 @@ public enum Denoise {
     static let nFFT = 1024, hop = 256
     static let bins = nFFT / 2 + 1
     static let noisePercentile = 20.0
-    static let gateLo: Float = 1.5, gateHi: Float = 3.0
-    static let floor = Float(pow(10.0, -24.0 / 20))
+    /// |STFT| of hiss is Rayleigh-distributed: mean power = p20^2 * 2 / (-2 ln 0.8).
+    static let p20ToPower = Float(2.0 / (-2.0 * log(0.8)))
+    static let alpha: Float = 0.98          // ~0.8 s of memory
+    static let floor = Float(pow(10.0, -12.0 / 20))
 
     /// np.hanning(1025)[:-1]: the periodic Hann window.
     static let window: [Float] = (0..<nFFT).map { Float(0.5 - 0.5 * cos(2 * Double.pi * Double($0) / Double(nFFT))) }
@@ -72,46 +79,21 @@ public enum Denoise {
         let inverse = FFT1024()
         let outLen = hop * (T - 1) + nFFT
         var out = [Float](repeating: 0, count: outLen)
-        let noise = profile.map { max($0, 1e-12) }
+        let noise = profile.map { max($0 * $0 * p20ToPower, 1e-24) }
 
-        func rawMask(_ re: [Float], _ im: [Float]) -> [Float] {
-            (0..<bins).map { k in
-                let ratio = (re[k] * re[k] + im[k] * im[k]).squareRoot() / noise[k]
-                return min(max((ratio - gateLo) / (gateHi - gateLo), 0), 1)
-            }
-        }
-
-        // Frame t is finished once frame t+1's raw mask is known (3-frame time smoothing).
-        var ring: [(re: [Float], im: [Float], mask: [Float])] = []   // frames t-1, t, t+1
-        var next = 0
-        func finish(_ t: Int, _ before: [Float], _ cur: (re: [Float], im: [Float], mask: [Float]), _ after: [Float]) {
-            var s = [Float](repeating: 0, count: bins)
-            for k in 0..<bins { s[k] = (before[k] + cur.mask[k] + after[k]) / 3 }
-            var re = cur.re, im = cur.im
+        // the recursion needs only the previous frame's gain and power-over-hiss per bin
+        var gPrev = [Float](repeating: 1, count: bins), postPrev = [Float](repeating: 1, count: bins)
+        frames.forEach { t, re, im in
+            var re = re, im = im
             for k in 0..<bins {
-                var sum: Float = 0
-                for d in -2...2 { sum += s[min(max(k + d, 0), bins - 1)] }
-                let g = max(sum / 5, floor)
+                let post = (re[k] * re[k] + im[k] * im[k]) / noise[k]
+                let prio = alpha * gPrev[k] * gPrev[k] * postPrev[k] + (1 - alpha) * max(post - 1, 0)
+                let g = max(prio / (1 + prio), floor)
+                gPrev[k] = g; postPrev[k] = post
                 re[k] *= g; im[k] *= g
             }
             let y = inverse.inverse(re, im)
             for i in 0..<nFFT { out[t * hop + i] += y[i] * window[i] }
-        }
-        frames.forEach { t, re, im in
-            ring.append((re, im, rawMask(re, im)))
-            if ring.count == 2, next == 0 {          // first frame: its "before" is itself (edge padding)
-                finish(0, ring[0].mask, ring[0], ring[1].mask)
-                next = 1
-            } else if ring.count == 3 {
-                finish(next, ring[0].mask, ring[1], ring[2].mask)
-                next += 1
-                ring.removeFirst()
-            }
-        }
-        if T == 1 {
-            finish(0, ring[0].mask, ring[0], ring[0].mask)
-        } else {                                     // last frame: its "after" is itself
-            finish(T - 1, ring[ring.count - 2].mask, ring[ring.count - 1], ring[ring.count - 1].mask)
         }
 
         // divide by the summed squared windows, then drop the padding

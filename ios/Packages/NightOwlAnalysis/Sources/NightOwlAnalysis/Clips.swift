@@ -10,7 +10,7 @@ public enum Clips {
     static let gaspClipMs = 8_000, gaspPrerollMs = 3_000
     static let prerollMs = 3_000          // analyze.py CLIP_PREROLL_MS: which capture a clip belongs to
     /// Longer clips are cleaned in 60 s blocks with ~5 s either side thrown away
-    /// (see make). Both are whole numbers of the hiss gate's 256-sample hop, so
+    /// (see make). Both are whole numbers of the hiss filter's 256-sample hop, so
     /// every block sees the same STFT frames the whole clip would.
     static let blockSamples = 60 * Audio.sampleRate, marginSamples = 320 * Denoise.hop
     /// Up to a block and its margins (70 s), a clip is cleaned in one piece, as analyze.py does.
@@ -95,7 +95,8 @@ public enum Clips {
         // Accelerate never gives back (RealFFT keeps them). Clips over 70 s are
         // cleaned in 60 s blocks instead, so no FFT is longer than ~1.3M points,
         // each block with ~5 s either side that is thrown away: the hum notches
-        // ring for well under a second, the hiss gate for 50 ms.
+        // ring for well under a second, and the hiss filter remembers ~0.8 s
+        // (its 0.98-per-frame memory is down to 0.002 after the 320-frame margin).
         var clean: [Float]
         if range.count <= wholeMax {
             clean = try piece(range.lowerBound, range.upperBound)

@@ -20,6 +20,7 @@ let package = Package(
                 .copy("Resources/yamnet_class_map.csv"),
             ]),
         .executableTarget(name: "owl-analyze", dependencies: ["NightOwlAnalysis"]),
-        .testTarget(name: "NightOwlAnalysisTests", dependencies: ["NightOwlAnalysis"]),
+        .testTarget(name: "NightOwlAnalysisTests", dependencies: ["NightOwlAnalysis"],
+                    exclude: ["Fixtures"]),   // raw float32 read by path in DenoiseTests
     ]
 )

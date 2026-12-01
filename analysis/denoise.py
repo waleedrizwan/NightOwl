@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """Remove the USB mic's steady hiss so breathing and snoring are easy to hear.
 
-Spectral gating, numpy only. The hiss is the mic's own electronic noise: it is
-stationary (the same spectrum all night), so its profile can be measured from
-the quietest moments and subtracted everywhere. Per frequency bin:
+Decision-directed Wiener filter, numpy only. The hiss is the mic's own
+electronic noise: it is stationary (the same spectrum all night), so its
+profile can be measured from the quietest moments and taken out everywhere.
+Per frequency bin:
 
-    noise[f]   = a low percentile of |STFT| over time (breaths are brief; hiss is always there)
-    mask[t, f] = soft step from 0 to 1 as |STFT| rises from 1.5x to 3x noise[f]
+    noise[f]  = mean hiss power, from a low percentile of |STFT| over time
+                (breaths are brief; hiss is always there)
+    prio[t,f] = ALPHA * G[t-1,f]^2 * post[t-1,f] + (1 - ALPHA) * max(post[t,f] - 1, 0)
+                where post = |STFT|^2 / noise: how far this frame stands above the hiss
+    G[t,f]    = max(prio / (1 + prio), floor)
 
-The mask is smoothed across neighbouring frames and bins to avoid "musical
-noise" chirps, and floored at -24 dB so the room keeps a natural trace of
-sound instead of dropping to digital silence.
+Leaning on the previous frame (ALPHA) keeps the gain steady on plain hiss, so
+the room between snores is a smooth, quieter hiss instead of a twinkle. The
+floor of -12 dB means nothing is turned down by more than that, so a quiet
+breath never drops out relative to the hiss around it.
 
-This is for LISTENING (clips in the report). Detection still runs on the raw
-audio so its numbers stay comparable with the iPhone app.
+This is for LISTENING (clips in the report). Detection still runs on the
+hum-removed audio before this step, so its numbers stay comparable with the
+iPhone app (ios/Packages/NightOwlAnalysis, Denoise.swift does the same).
 
 Usage: denoise.py IN.wav OUT.wav [--boost]
 """
@@ -26,8 +32,11 @@ import numpy as np
 
 N_FFT, HOP = 1024, 256          # 64 ms frames, 16 ms hop at 16 kHz
 NOISE_PERCENTILE = 20
-GATE_LO, GATE_HI = 1.5, 3.0     # x noise: below LO fully suppressed, above HI fully kept
-FLOOR_DB = -24.0
+# |STFT| of hiss is Rayleigh-distributed, so its mean power is
+# p20^2 * 2 / (-2 ln 0.8) = 4.48 * p20^2, where p20 is the 20th-percentile magnitude.
+P20_TO_POWER = 2.0 / (-2.0 * np.log(0.8))
+ALPHA = 0.98                    # how much each frame's gain leans on the previous one (~0.8 s memory)
+FLOOR_DB = -12.0                # nothing is ever turned down by more than this
 
 
 def _stft(x: np.ndarray) -> np.ndarray:
@@ -53,30 +62,23 @@ def _istft(X: np.ndarray, length: int) -> np.ndarray:
     return out[N_FFT // 2:N_FFT // 2 + length]
 
 
-def _smooth(m: np.ndarray, t: int = 3, f: int = 5) -> np.ndarray:
-    """Moving average over time then frequency (edges padded by repetition)."""
-    for axis, k in ((0, t), (1, f)):
-        pad = [(0, 0), (0, 0)]
-        pad[axis] = (k // 2, k // 2)
-        mp = np.pad(m, pad, mode="edge")
-        c = np.cumsum(mp, axis=axis)
-        c = np.insert(c, 0, 0, axis=axis)
-        m = (np.take(c, range(k, c.shape[axis]), axis=axis)
-             - np.take(c, range(0, c.shape[axis] - k), axis=axis)) / k
-    return m
-
-
 def denoise(x: np.ndarray, noise_profile: np.ndarray | None = None) -> np.ndarray:
     """x: float audio at 16 kHz. Returns the cleaned signal, same length.
     Pass noise_profile (from noise_profile()) to reuse one measured elsewhere."""
     x = x - np.mean(x)                         # this mic has a small DC offset
     X = _stft(x)
-    mag = np.abs(X)
-    noise = noise_profile if noise_profile is not None else np.percentile(mag, NOISE_PERCENTILE, axis=0)
-    ratio = mag / np.maximum(noise, 1e-12)
-    mask = np.clip((ratio - GATE_LO) / (GATE_HI - GATE_LO), 0.0, 1.0)
-    mask = np.maximum(_smooth(mask), 10 ** (FLOOR_DB / 20))
-    return _istft(X * mask, len(x))
+    P = np.abs(X) ** 2
+    p20 = noise_profile if noise_profile is not None else np.percentile(np.sqrt(P), NOISE_PERCENTILE, axis=0)
+    noise = np.maximum(p20 ** 2 * P20_TO_POWER, 1e-24)
+    gmin = 10 ** (FLOOR_DB / 20)
+    G = np.empty_like(P)
+    g_prev, post_prev = np.ones(P.shape[1]), np.ones(P.shape[1])
+    for t in range(P.shape[0]):
+        post = P[t] / noise                    # this frame's power over the hiss
+        prio = ALPHA * g_prev ** 2 * post_prev + (1 - ALPHA) * np.maximum(post - 1, 0)
+        G[t] = np.maximum(prio / (1 + prio), gmin)
+        g_prev, post_prev = G[t], post
+    return _istft(X * G, len(x))
 
 
 # --- steady tones (hum) -------------------------------------------------------

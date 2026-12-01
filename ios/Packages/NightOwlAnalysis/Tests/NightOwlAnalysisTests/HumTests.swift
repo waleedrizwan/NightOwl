@@ -43,7 +43,7 @@ final class HumTests: XCTestCase {
 }
 
 final class DenoiseTests: XCTestCase {
-    /// With a zero hiss profile every bin is far above it, the mask is 1, and
+    /// With a zero hiss profile every bin is far above it, the gain is 1, and
     /// the STFT round trip must give back the signal minus its mean.
     func testZeroProfileGivesTheSignalBack() {
         let x: [Float] = (0..<20_000).map { Float(sin(Double($0) * 0.05) * 0.3 + 0.01) }
@@ -53,14 +53,32 @@ final class DenoiseTests: XCTestCase {
         XCTAssertEqual(zip(x, y).map { abs($0 - mean - $1) }.max()!, 0, accuracy: 1e-4)
     }
 
-    /// White noise measured as its own hiss is turned down to ~0.45x, as denoise.py
-    /// does (0.448 on the same kind of signal): its 20th-percentile profile sits
-    /// below most bins' peaks, so many are only partly gated.
+    /// White noise measured as its own hiss is turned down to ~0.255x, as denoise.py
+    /// does (0.254-0.255 over 20 seeds): most of it sits at the -12 dB floor, a
+    /// little rides above where the noise briefly peaks.
     func testHissAtTheProfileIsSuppressed() {
         var g = SystemRandomNumberGenerator()
         let x: [Float] = (0..<64_000).map { _ in Float.random(in: -0.01...0.01, using: &g) }
         let y = Denoise.denoise(x, profile: Denoise.noiseProfile(x))
         func rms(_ v: [Float]) -> Float { (v.map { $0 * $0 }.reduce(0, +) / Float(v.count)).squareRoot() }
-        XCTAssertEqual(rms(Array(y[8_000..<56_000])) / rms(Array(x[8_000..<56_000])), 0.448, accuracy: 0.02)
+        XCTAssertEqual(rms(Array(y[8_000..<56_000])) / rms(Array(x[8_000..<56_000])), 0.255, accuracy: 0.01)
+    }
+
+    /// Same output as denoise.py on 20 s of a synthetic scene (end of a pause, a gasp,
+    /// three snores with breaths), hum already removed. Fixtures/: raw float32,
+    /// 16 kHz mono; expected_wiener.f32 is denoise.denoise(in, profile) in Python.
+    func testMatchesDenoisePy() throws {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+        func load(_ name: String) throws -> [Float] {
+            let d = try Data(contentsOf: dir.appendingPathComponent(name))
+            return d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
+        let x = try load("in.f32"), profile = try load("profile.f32"), expected = try load("expected_wiener.f32")
+        XCTAssertEqual(profile.count, Denoise.bins)
+        let y = Denoise.denoise(x, profile: profile)
+        XCTAssertEqual(y.count, expected.count)
+        var err = 0.0, sig = 0.0
+        for i in y.indices { let d = Double(y[i] - expected[i]); err += d * d; sig += Double(expected[i] * expected[i]) }
+        XCTAssertLessThan((err / sig).squareRoot(), 0.01, "difference, as a share of the expected RMS")
     }
 }

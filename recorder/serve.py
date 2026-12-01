@@ -15,6 +15,12 @@ it is created on first start. Run by cron (install.sh), one copy at a time.
     POST /stop                      end tonight's recording (stop.sh, the "I'm up" button)
     POST /start                     record now until the next scheduled stop time (or {"until": "HH:MM"})
     POST /schedule                  {"auto": true, "start": "02:00", "end": "11:00"}: when record.sh records
+
+The iPhone app's diagnostics and remote control (analysis/owl-phone on the Mac):
+    POST /log                       {"events": [...]}: the app's event log, appended to ~/nightowl/phone/log.jsonl
+    POST /commands                  {"cmd": "...", "args": {...}}: queue a command for the app; returns it with its id
+    GET  /commands                  commands the app hasn't answered yet (?all=1: the last 50, answered too)
+    POST /commands/<id>             {"ok": bool, "result": ...}: the app's answer
 """
 from __future__ import annotations
 
@@ -26,6 +32,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -118,6 +125,38 @@ def nights() -> list[dict]:
     return out
 
 
+PHONE = APP / "phone"
+PHONE_LOG = PHONE / "log.jsonl"
+COMMANDS = PHONE / "commands.json"
+LOG_MAX = 20 * 1024 * 1024            # then log.jsonl → log.1.jsonl (one old copy kept)
+phone_lock = threading.Lock()
+
+
+def append_phone_log(events: list, client: str) -> int:
+    rx = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    lines = "".join(json.dumps({"rx": rx, "from": client, **e} if isinstance(e, dict) else {"rx": rx, "raw": e},
+                               separators=(",", ":")) + "\n" for e in events)
+    with phone_lock:
+        PHONE.mkdir(parents=True, exist_ok=True)
+        if PHONE_LOG.exists() and PHONE_LOG.stat().st_size > LOG_MAX:
+            PHONE_LOG.replace(PHONE / "log.1.jsonl")
+        with open(PHONE_LOG, "a") as fh:
+            fh.write(lines)
+    return len(events)
+
+
+def load_commands() -> list:
+    try:
+        return json.loads(COMMANDS.read_text())
+    except (OSError, ValueError):
+        return []
+
+
+def save_commands(cmds: list):
+    PHONE.mkdir(parents=True, exist_ok=True)
+    write_atomic(COMMANDS, json.dumps(cmds[-200:], indent=1))
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -131,6 +170,9 @@ class Handler(BaseHTTPRequestHandler):
     TOKEN = ""
 
     def log_message(self, fmt, *args):   # one short line per request, never the token
+        # the app's log uploads and command polls come every few seconds: only their failures
+        if self.path.split("?")[0] in ("/log", "/commands") and len(args) > 1 and str(args[1]) == "200":
+            return
         sys.stderr.write(f"{time.strftime('%F %T')} {self.client_address[0]} {fmt % args}\n")
 
     def send_json(self, body, status=200):
@@ -164,6 +206,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(self.status())
         if parts == ["nights"]:
             return self.send_json({"nights": nights()})
+        if parts == ["commands"]:
+            with phone_lock:
+                cmds = load_commands()
+                if "all=1" in self.path:
+                    return self.send_json({"commands": cmds[-50:]})
+                pending = [c for c in cmds if c.get("done") is None]
+                now = time.time()
+                for c in pending:          # when the app first saw it, for the Mac's "--wait"
+                    c.setdefault("seen", now)
+                if pending:
+                    save_commands(cmds)
+            return self.send_json({"commands": pending})
         if len(parts) == 3 and parts[0] == "nights":
             night, name = parts[1], parts[2]
             if name.endswith(".sha256"):
@@ -220,12 +274,12 @@ class Handler(BaseHTTPRequestHandler):
             "manualUntil": until * 1000 if until else None,   # ms, like the app's other times
         }
 
-    def body(self) -> dict:
+    def body(self, limit: int = 4096) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
         if not n:
             return {}
         try:
-            data = json.loads(self.rfile.read(min(n, 4096)))
+            data = json.loads(self.rfile.read(min(n, limit)))
         except ValueError:
             return {}
         return data if isinstance(data, dict) else {}
@@ -234,6 +288,30 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         path = self.path.split("?")[0].rstrip("/")
+        if path == "/log":
+            events = self.body(limit=4 * 1024 * 1024).get("events")
+            if not isinstance(events, list):
+                return self.send_json({"error": "want {\"events\": [...]}"}, 400)
+            return self.send_json({"stored": append_phone_log(events, self.client_address[0])})
+        if path == "/commands":
+            b = self.body(limit=64 * 1024)
+            if not isinstance(b.get("cmd"), str):
+                return self.send_json({"error": "want {\"cmd\": \"...\", \"args\": {...}}"}, 400)
+            cmd = {"id": secrets.token_hex(4), "cmd": b["cmd"], "args": b.get("args") or {},
+                   "created": time.time(), "done": None}
+            with phone_lock:
+                save_commands(load_commands() + [cmd])
+            return self.send_json(cmd)
+        if path.startswith("/commands/"):
+            cid, b = path.split("/")[2], self.body(limit=4 * 1024 * 1024)
+            with phone_lock:
+                cmds = load_commands()
+                for c in cmds:
+                    if c["id"] == cid:
+                        c.update(done=time.time(), ok=bool(b.get("ok")), result=b.get("result"))
+                        save_commands(cmds)
+                        return self.send_json(c)
+            return self.send_json({"error": "no such command"}, 404)
         if path == "/stop":
             r = subprocess.run([str(APP / "stop.sh")], capture_output=True, text=True, timeout=30)
             return self.send_json({"stopped": r.returncode == 0,

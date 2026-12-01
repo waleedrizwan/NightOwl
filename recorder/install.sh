@@ -13,6 +13,11 @@ ssh "$HOST" 'mkdir -p ~/nightowl ~/nights'
 scp -q "$HERE/record.sh" "$HOST:nightowl/record.sh.new"
 scp -q "$HERE/stop.sh" "$HOST:nightowl/stop.sh.new"
 scp -q "$HERE/serve.py" "$HOST:nightowl/serve.py.new"
+# The "owl" capture device record.sh uses (speex resampler, libasound2-plugins).
+scp -q "$HERE/asoundrc" "$HOST:.asoundrc.new"
+ssh "$HOST" 'mv ~/.asoundrc.new ~/.asoundrc
+  ls /usr/lib/*/alsa-lib/libasound_module_rate_speexrate_best.so >/dev/null 2>&1 ||
+    echo "WARNING: libasound2-plugins is missing (sudo apt-get install --no-install-recommends libasound2-plugins); record.sh will fall back to plughw"'
 ssh "$HOST" 'cd ~/nightowl && chmod +x record.sh.new stop.sh.new serve.py.new &&
   mv record.sh.new record.sh && mv stop.sh.new stop.sh && mv serve.py.new serve.py'
 # Replace any earlier recorder entries (including the pre-rename dreamcatcher/ one)

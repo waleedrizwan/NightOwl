@@ -1,0 +1,13 @@
+# Night Owl: the Yeti only records 44.1 or 48 kHz stereo, so ALSA converts to
+# the 16 kHz mono record.sh asks for. Plain plughw does that with linear
+# interpolation; this "owl" device uses the speex resampler instead
+# (needs libasound2-plugins). install.sh copies this to ~/.asoundrc on the Pi.
+pcm.owl {
+    type plug
+    slave {
+        pcm "hw:CARD=Microphones,DEV=0"
+        rate 48000
+        channels 2
+    }
+    rate_converter "speexrate_best"
+}

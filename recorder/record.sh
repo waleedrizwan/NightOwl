@@ -22,7 +22,12 @@ set -u
 # timezone (changing that needs sudo; this does not).
 export TZ="${OWL_TZ:-America/Toronto}"
 
-DEVICE="${OWL_DEVICE:-plughw:CARD=Microphones,DEV=0}"
+# "owl" (asoundrc, installed as ~/.asoundrc) converts the Yeti's 48 kHz stereo
+# with the speex resampler. If it ever stops working while the mic itself
+# still records (plugin removed, config lost), fall back to plain plughw,
+# which converts with linear interpolation: a worse converter beats no night.
+DEVICE="${OWL_DEVICE:-owl}"
+FALLBACK_DEVICE="plughw:CARD=Microphones,DEV=0"
 CHUNK_SECS="${OWL_CHUNK_SECS:-600}"
 ROOT="${OWL_ROOT:-$HOME/nights}"
 LOG="${OWL_LOG:-$HOME/nightowl/record.log}"
@@ -98,6 +103,13 @@ while :; do
 
   [ "$(date +%s)" -ge "$end" ] && { log "recording ended"; exit 0; }
   [ -z "$(target_end)" ] && continue     # stopped: the loop top logs and exits
+  if [ "$DEVICE" != "$FALLBACK_DEVICE" ] \
+     && ! arecord -q -D "$DEVICE" -f S16_LE -c 1 -r 16000 -d 1 /dev/null 2>/dev/null \
+     && arecord -q -D "$FALLBACK_DEVICE" -f S16_LE -c 1 -r 16000 -d 1 /dev/null 2>/dev/null; then
+    log "device $DEVICE fails but $FALLBACK_DEVICE works; switching to it for the rest of the night"
+    DEVICE=$FALLBACK_DEVICE
+    continue
+  fi
   log "arecord exited early (rc=$rc), mic unplugged? retrying in 30s"
   sleep 30
 done

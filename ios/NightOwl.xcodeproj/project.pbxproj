@@ -12,6 +12,7 @@
 		1D1499A14273D1A34263A094 /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9CA27576A2FE274BE2A838 /* Store.swift */; };
 		449ED6DC163F785AABE0A833 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59CF9A3ADABAD6ED8CC045BB /* Theme.swift */; };
 		61EB5324327CC59653795D11 /* NightView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5E07E22F175F6020EBBC019 /* NightView.swift */; };
+		736006AE74860D8F10798497 /* Telemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFCB5FA2A3B8284087477516 /* Telemetry.swift */; };
 		85979EFC157C047DC046AC7A /* PhoneAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4598967F173C684B290614F4 /* PhoneAnalysis.swift */; };
 		CD4F89F674832432FF368B67 /* NightOwlAnalysis in Frameworks */ = {isa = PBXBuildFile; productRef = 9768E6D6D81F2725E0254B14 /* NightOwlAnalysis */; };
 		E829DC6CF7481ADED9CE274D /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D3F75B5DF808E0E9AEAC0C2 /* RootView.swift */; };
@@ -29,6 +30,7 @@
 		59CF9A3ADABAD6ED8CC045BB /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		919750C5FC44DF6FD6F45011 /* NightOwlApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightOwlApp.swift; sourceTree = "<group>"; };
 		994F324C4EEA365435471406 /* NightOwlAnalysis */ = {isa = PBXFileReference; lastKnownFileType = folder; name = NightOwlAnalysis; path = Packages/NightOwlAnalysis; sourceTree = SOURCE_ROOT; };
+		AFCB5FA2A3B8284087477516 /* Telemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Telemetry.swift; sourceTree = "<group>"; };
 		B5E07E22F175F6020EBBC019 /* NightView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightView.swift; sourceTree = "<group>"; };
 		C10A32505D6B38FEA7506675 /* NightOwl.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = NightOwl.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -73,6 +75,7 @@
 				4598967F173C684B290614F4 /* PhoneAnalysis.swift */,
 				4D3F75B5DF808E0E9AEAC0C2 /* RootView.swift */,
 				1E9CA27576A2FE274BE2A838 /* Store.swift */,
+				AFCB5FA2A3B8284087477516 /* Telemetry.swift */,
 				59CF9A3ADABAD6ED8CC045BB /* Theme.swift */,
 				4B3165303200692B5BE59971 /* TrendsView.swift */,
 			);
@@ -168,6 +171,7 @@
 				85979EFC157C047DC046AC7A /* PhoneAnalysis.swift in Sources */,
 				E829DC6CF7481ADED9CE274D /* RootView.swift in Sources */,
 				1D1499A14273D1A34263A094 /* Store.swift in Sources */,
+				736006AE74860D8F10798497 /* Telemetry.swift in Sources */,
 				449ED6DC163F785AABE0A833 /* Theme.swift in Sources */,
 				ED0732388C49D1040960F57C /* TrendsView.swift in Sources */,
 			);

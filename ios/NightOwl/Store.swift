@@ -63,6 +63,7 @@ final class Store {
     private(set) var hasFolder = false
     var openNight: String?            // set by a notification tap or a finished analysis
     var job: Job?                     // analysis on this iPhone in progress (PhoneAnalysis.swift)
+    @ObservationIgnored var jobTask: Task<Bool, Never>?   // the job itself, to cancel it from the Mac (Telemetry.swift)
     var piStatus: PiClient.Status?    // the Pi's own word on recording and its schedule (nil: unknown)
     var piToken: String? = Keychain.get("token") {
         didSet { Keychain.set("token", piToken) }
@@ -95,6 +96,11 @@ final class Store {
     func savePhoneNight(_ n: Night) {
         phoneNights = (phoneNights.filter { $0.dir != n.dir } + [n]).sorted { $0.dir < $1.dir }
         try? FileManager.default.createDirectory(at: phoneNightsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(Payload(nights: phoneNights)).write(to: phoneNightsURL, options: .atomic)
+    }
+
+    func removePhoneNight(_ dir: String) {
+        phoneNights = phoneNights.filter { $0.dir != dir }
         try? JSONEncoder().encode(Payload(nights: phoneNights)).write(to: phoneNightsURL, options: .atomic)
     }
 

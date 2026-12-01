@@ -134,17 +134,22 @@ extension Store {
     /// the system won't start one) it runs here and needs the app kept open.
     @MainActor
     func analyzeOnPhone(stopFirst: Bool) async {
-        guard pi != nil, job == nil else { return }
+        guard pi != nil, job == nil else {
+            Log.event("job.not.started", ["hasPi": pi != nil, "busy": job != nil])
+            return
+        }
+        Log.event("job.start", ["stopFirst": stopFirst].merging(Telemetry.env()) { a, _ in a })
         job = Job(stage: stopFirst ? "Stopping the recorder" : "Connecting to the Pi")
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
             job = nil
+            Remote.flushNow("job ended")
         }
         if #available(iOS 26, *),
            await ContinuedJob.run(title: "Night Owl", subtitle: job?.stage ?? "", work: { report in
                self.job?.inBackground = true
-               return await self.runJob(stopFirst: stopFirst, report: report)
+               return await self.runCancellable(stopFirst: stopFirst, report: report)
            }, leftInForeground: {
                self.job?.inBackground = false      // the card now says to keep the app open
            }) {
@@ -163,7 +168,24 @@ extension Store {
             MainActor.assumeIsolated { endBackground() }
         }
         defer { endBackground() }
-        _ = await runJob(stopFirst: stopFirst) { _, _ in }
+        _ = await runCancellable(stopFirst: stopFirst) { _, _ in }
+    }
+
+    /// The job as a task of its own, so the Mac can cancel it (owl-phone send cancel).
+    @MainActor
+    private func runCancellable(stopFirst: Bool, report: @escaping @MainActor (String, Double) -> Void) async -> Bool {
+        let t = Task { @MainActor in await self.runJob(stopFirst: stopFirst, report: report) }
+        jobTask = t
+        defer { jobTask = nil }
+        return await withTaskCancellationHandler { await t.value } onCancel: { t.cancel() }
+    }
+
+    @MainActor
+    func cancelJob() -> Bool {
+        guard let jobTask else { return false }
+        Log.event("job.cancel.requested")
+        jobTask.cancel()
+        return true
     }
 
     /// The job itself. report(stage, overall 0...1) feeds the system's progress UI.
@@ -173,6 +195,7 @@ extension Store {
         func set(_ step: Int, _ stage: String, overall: Double) {
             guard var j = job else { return }
             if j.stage != stage || abs(j.overall - overall) >= 0.001 { j.lastProgress = .now }
+            if j.step != step { Log.event("job.step", ["step": step, "stage": stage, "overall": overall]) }
             j.step = step
             j.stage = stage
             j.overall = max(j.overall, overall)
@@ -182,7 +205,8 @@ extension Store {
         do {
             if stopFirst {
                 set(1, "Stopping the recorder", overall: 0.01)
-                try await pi.stop()
+                let out = try await pi.stop()
+                Log.event("pi.stopped", ["output": out])
                 wokeAt = .now
             }
             let today = Self.piDay.string(from: .now)
@@ -196,10 +220,15 @@ extension Store {
                 throw PhoneError.noNewNight(latest: listing.night, micMissing: mic == false)
             }
 
+            Log.event("job.night", ["night": listing.night, "today": today, "files": listing.files.count,
+                                    "complete": listing.files.filter(\.complete).count, "bytes": listing.completeBytes,
+                                    "onPi": listings.map(\.night)])
             set(1, "Downloading last night from the Pi", overall: 0.02)
+            let dlStart = Date()
             let dir = try await pi.download(listing, into: Self.audioRoot, waiting: { lost in
                 Task { @MainActor in
                     JobLog.write(lost ? "lost the Pi mid-download; waiting" : "Pi back")
+                    Log.event(lost ? "download.lost" : "download.back")
                     if lost { set(1, "Lost the Pi for a moment, waiting for it to come back", overall: self.job?.overall ?? 0.02) }
                 }
             }) { done, total in
@@ -209,6 +238,8 @@ extension Store {
                         overall: 0.02 + 0.28 * f)
                 }
             }
+            let dlSec = Date.now.timeIntervalSince(dlStart)
+            Log.event("download.done", ["sec": dlSec, "MBps": Double(listing.completeBytes) / 1e6 / max(dlSec, 0.001)])
             Self.pruneAudio(keeping: listing.night)
 
             set(2, "Finding steady hums", overall: 0.30)
@@ -216,10 +247,13 @@ extension Store {
             // entitlement, and it only saved ~5 s a night (benchmark, iPhone 17)
             // per-file results are kept beside the audio, so a run iOS cuts short resumes at the file it was on
             let result = try await Analyzer(workers: 2, computeUnits: .cpuOnly)
-                .analyze(night: dir, checkpoints: dir.appendingPathComponent(".analysis")) { stage, f in
-                Task { @MainActor in set(f < 0.15 ? 2 : 3, stage, overall: 0.30 + 0.60 * f) }
-            }
+                .analyze(night: dir, checkpoints: dir.appendingPathComponent(".analysis"),
+                         progress: { stage, f in
+                             Task { @MainActor in set(f < 0.15 ? 2 : 3, stage, overall: 0.30 + 0.60 * f) }
+                         },
+                         trace: { event, fields in Log.event(event, fields) })
             set(4, "Making clips to listen to", overall: 0.90)
+            let clipsStart = Date()
             let clips = Task.detached(priority: .userInitiated) {
                 try Clips.write(result, into: Self.phoneClipsRoot.appendingPathComponent(listing.night),
                                 prefix: "\(Self.phoneClipsPrefix)\(listing.night)/") { f in
@@ -229,11 +263,14 @@ extension Store {
             // a detached task doesn't hear this one being cancelled: pass it on, so the job stops when iOS says stop
             let withClips = try await withTaskCancellationHandler { try await clips.value } onCancel: { clips.cancel() }
             try Task.checkCancellation()
+            Log.event("clips.done", ["sec": Date.now.timeIntervalSince(clipsStart)])
             let night = try JSONDecoder().decode(Night.self, from: JSONEncoder().encode(withClips))
             savePhoneNight(night)
             error = nil
             openNight = night.dir
             report("Report ready", 1)
+            Log.event("job.done", ["night": night.dir, "score": night.score, "sec": Date.now.timeIntervalSince(job?.started ?? .now)]
+                .merging(Telemetry.env()) { a, _ in a })
             JobLog.write("done: \(night.dir) in \(Int(Date.now.timeIntervalSince(job?.started ?? .now)))s")
             Self.notify(title: "Snore Score \(night.score) · \(night.band)",
                         body: (night.snoreMs > 0 ? "\(Self.hm(night.snoreMs)) snoring" : "No snoring")
@@ -243,11 +280,14 @@ extension Store {
             return true
         } catch is CancellationError {
             JobLog.write("cancelled at \(job?.stage ?? "?")")
+            Log.event("job.cancelled", ["stage": job?.stage ?? "?"].merging(Telemetry.env()) { a, _ in a })
             error = "iOS stopped the analysis before it finished (the phone may have been too busy or too warm). Tap it again to pick up where it left off: the download and the files already listened to are kept."
             Self.notify(title: "Last night's report didn't finish", body: "Open Night Owl and tap I'm up to pick up where it left off.")
             return false
         } catch {
             JobLog.write("failed at \(job?.stage ?? "?"): \(error)")
+            Log.event("job.failed", ["stage": job?.stage ?? "?", "error": "\(error)", "type": "\(type(of: error))"]
+                .merging(Telemetry.env()) { a, _ in a })
             self.error = "\(error)"
             Self.notify(title: "Last night's report didn't finish", body: "\(error)")
             return false
@@ -339,6 +379,7 @@ enum JobLog {
 
     static func write(_ line: String) {
         print("[job] \(line)")
+        Log.event("joblog", ["msg": line])
         let stamped = "\(ISO8601DateFormatter().string(from: .now)) \(line)\n"
         if let h = try? FileHandle(forWritingTo: url) {
             _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(stamped.utf8)); try? h.close()
@@ -403,6 +444,7 @@ enum ContinuedJob {
                             leftInForeground()
                         } else {
                             JobLog.write("expired")
+                            Log.event("bgtask.expired", Telemetry.env())
                             running.cancel()
                         }
                     }

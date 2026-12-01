@@ -190,6 +190,7 @@ public struct PiClient: Sendable {
 
     private func call<T>(_ body: () async throws -> T) async throws -> T {
         do { return try await body() } catch let e as URLError {
+            if e.code == .cancelled { throw CancellationError() }   // our own task was cancelled, not the Pi's doing
             throw PiError.unreachable(e.localizedDescription)
         }
     }

@@ -21,6 +21,7 @@ public enum Clips {
         let jobs = report.bouts.indices.prefix(boutClipCap).count + report.gasps.count
         var done = 0
         for i in report.bouts.indices.prefix(boutClipCap) {
+            try Task.checkCancellation()
             let b = report.bouts[i]
             let name = "snore_\(clock(b.startMs)).\(ext)"
             try make(result, t0: b.startMs - boutPadMs, ms: b.endMs - b.startMs + 2 * boutPadMs,
@@ -29,6 +30,7 @@ public enum Clips {
             done += 1; progress?(Double(done) / Double(jobs))
         }
         for i in report.gasps.indices {
+            try Task.checkCancellation()
             let g = report.gasps[i]
             let name = "gasp_\(clock(g.tMs)).\(ext)"
             try make(result, t0: g.tMs - gaspPrerollMs, ms: gaspClipMs, to: dir.appendingPathComponent(name), format: format)

@@ -14,7 +14,7 @@ public enum AnalysisError: Error, CustomStringConvertible {
 }
 
 /// One 500 ms frame: the levels and scores the counting rules look at.
-public struct Frame: Sendable {
+public struct Frame: Sendable, Codable, Equatable {
     public let tMs: Int              // window START (spec §0)
     public let rmsDbfs: Double
     public let peakDbfs: Double
@@ -51,8 +51,13 @@ public struct Analyzer: Sendable {
         let profiles: [[Float]]
     }
 
-    public func analyze(night dir: URL, progress: (@Sendable (String, Double) -> Void)? = nil) async throws -> Result {
+    /// With `checkpoints` (a folder), each file's results are saved there as they
+    /// finish and reused by the next run, so a run that was cut short picks up
+    /// at the file it stopped on instead of starting the night again.
+    public func analyze(night dir: URL, checkpoints: URL? = nil,
+                        progress: (@Sendable (String, Double) -> Void)? = nil) async throws -> Result {
         let started = Date()
+        let saved = checkpoints.map(Checkpoints.init)
         let segments = try Recording.segments(in: dir)
         let chunks = segments.enumerated().flatMap { si, seg in seg.chunks.map { (si, seg.anchorMs, $0) } }
         let lanes = max(1, min(workers, chunks.count))
@@ -62,7 +67,14 @@ public struct Analyzer: Sendable {
         progress?("Finding steady hums", 0)
         let humsDone = Counter()
         let perFile = try await inLanes(chunks.count, lanes) { i in
-            let found = Hum.findTones(try chunks[i].2.samples())
+            let c = chunks[i].2
+            let found: [Double]
+            if let kept = saved?.tones(for: c) {
+                found = kept
+            } else {
+                found = Hum.findTones(try c.samples())
+                saved?.save(tones: found, for: c)
+            }
             progress?("Finding steady hums", 0.15 * Double(humsDone.increment()) / Double(chunks.count))
             return found
         }
@@ -73,16 +85,24 @@ public struct Analyzer: Sendable {
         // 1 s window lies inside the file; keep its first and last second for
         // the frames that straddle the boundary with the file before
         let done = Counter()
-        let parts = try await inLanes(chunks.count, lanes, perLane: { try YAMNet(computeUnits: computeUnits) }) { i, model in
+        let parts = try await inLanes(chunks.count, lanes, perLane: { LazyModel(computeUnits) }) { i, lane in
+            let model = { try lane.get() }
             let (_, anchor, c) = chunks[i]
-            let clean = Hum.removeHum(try c.samples(), tones: tones[i])
-            let ends = Self.frameEnds(c).filter { $0 - Audio.window >= c.segmentOffset }
-            let frames = try Self.frames(ends: ends, buffer: clean, bufferStart: c.segmentOffset, anchorMs: anchor, model: model)
-            // hiss profile of the whole file, for cleaning the clips that start in it
-            let profile = Denoise.noiseProfile(clean)
+            let part: Checkpoints.Part
+            if let kept = saved?.part(for: c, anchorMs: anchor, tones: tones[i]) {
+                part = kept
+            } else {
+                let clean = Hum.removeHum(try c.samples(), tones: tones[i])
+                let ends = Self.frameEnds(c).filter { $0 - Audio.window >= c.segmentOffset }
+                let frames = try Self.frames(ends: ends, buffer: clean, bufferStart: c.segmentOffset, anchorMs: anchor, model: model())
+                // hiss profile of the whole file, for cleaning the clips that start in it
+                part = Checkpoints.Part(frames: frames, head: Array(clean.prefix(Audio.window)),
+                                        tail: Array(clean.suffix(Audio.window)), profile: Denoise.noiseProfile(clean))
+                saved?.save(part, for: c, anchorMs: anchor, tones: tones[i])
+            }
             let n = done.increment()
             progress?("Listening for snores · file \(n) of \(chunks.count)", 0.15 + 0.85 * Double(n) / Double(chunks.count))
-            return (frames, head: Array(clean.prefix(Audio.window)), tail: Array(clean.suffix(Audio.window)), profile: profile)
+            return (part.frames, head: part.head, tail: part.tail, profile: part.profile)
         }
         let model = try YAMNet(computeUnits: computeUnits)
         var frames: [Frame] = []
@@ -213,6 +233,20 @@ public struct Analyzer: Sendable {
             for try await part in group { for (i, r) in part { results[i] = r } }
             return results.map { $0! }
         }
+    }
+}
+
+/// A lane's YAMNet, loaded the first time a file actually needs it (a resumed
+/// run may need none).
+final class LazyModel {
+    private let units: MLComputeUnits
+    private var model: YAMNet?
+    init(_ units: MLComputeUnits) { self.units = units }
+    func get() throws -> YAMNet {
+        if let model { return model }
+        let m = try YAMNet(computeUnits: units)
+        model = m
+        return m
     }
 }
 

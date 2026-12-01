@@ -2,7 +2,7 @@ import CoreML
 import Foundation
 import NightOwlAnalysis
 
-// owl-analyze NIGHT_DIR [--workers N] [--cpu] [--frames OUT.csv]
+// owl-analyze NIGHT_DIR [--workers N] [--cpu] [--frames OUT.csv] [--checkpoints DIR]
 // Runs the Swift analysis on a night folder and prints the night as the app
 // reads it, to compare with the Mac's Python report.
 
@@ -15,11 +15,12 @@ func option(_ name: String) -> String? {
 let workers = option("--workers").flatMap(Int.init) ?? 2
 let framesOut = option("--frames")
 let clipsOut = option("--clips")
+let checkpoints = option("--checkpoints")
 let cpu = args.contains("--cpu"), wav = args.contains("--wav")
 args.removeAll { $0 == "--cpu" || $0 == "--wav" }
 guard var path = args.first else {
     FileHandle.standardError.write("""
-        usage: owl-analyze NIGHT_DIR [--workers N] [--cpu] [--frames OUT.csv] [--clips DIR [--wav]]
+        usage: owl-analyze NIGHT_DIR [--workers N] [--cpu] [--frames OUT.csv] [--clips DIR [--wav]] [--checkpoints DIR]
                owl-analyze pi DOWNLOAD_DIR [NIGHT]   (token in $OWL_PI_TOKEN; downloads, then analyzes)
 
         """.data(using: .utf8)!)
@@ -54,7 +55,8 @@ final class Tally2: @unchecked Sendable {
 }
 
 let analyzer = Analyzer(workers: workers, computeUnits: cpu ? .cpuOnly : .all)
-let result = try await analyzer.analyze(night: URL(fileURLWithPath: path))
+let result = try await analyzer.analyze(night: URL(fileURLWithPath: path),
+                                        checkpoints: checkpoints.map { URL(fileURLWithPath: $0) })
 FileHandle.standardError.write(String(format: "analyzed %d frames in %.1f s (%d workers%@)\n",
                                       result.frames.count, result.seconds, workers, cpu ? ", CPU only" : "").data(using: .utf8)!)
 if let framesOut {

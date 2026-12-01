@@ -145,6 +145,8 @@ extension Store {
            await ContinuedJob.run(title: "Night Owl", subtitle: job?.stage ?? "", work: { report in
                self.job?.inBackground = true
                return await self.runJob(stopFirst: stopFirst, report: report)
+           }, leftInForeground: {
+               self.job?.inBackground = false      // the card now says to keep the app open
            }) {
             return
         }
@@ -212,16 +214,21 @@ extension Store {
             set(2, "Finding steady hums", overall: 0.30)
             // CPU only: the GPU isn't available to background work without a special
             // entitlement, and it only saved ~5 s a night (benchmark, iPhone 17)
-            let result = try await Analyzer(workers: 2, computeUnits: .cpuOnly).analyze(night: dir) { stage, f in
+            // per-file results are kept beside the audio, so a run iOS cuts short resumes at the file it was on
+            let result = try await Analyzer(workers: 2, computeUnits: .cpuOnly)
+                .analyze(night: dir, checkpoints: dir.appendingPathComponent(".analysis")) { stage, f in
                 Task { @MainActor in set(f < 0.15 ? 2 : 3, stage, overall: 0.30 + 0.60 * f) }
             }
             set(4, "Making clips to listen to", overall: 0.90)
-            let withClips = try await Task.detached(priority: .userInitiated) {
+            let clips = Task.detached(priority: .userInitiated) {
                 try Clips.write(result, into: Self.phoneClipsRoot.appendingPathComponent(listing.night),
                                 prefix: "\(Self.phoneClipsPrefix)\(listing.night)/") { f in
                     Task { @MainActor in set(4, "Making clips to listen to", overall: 0.90 + 0.10 * f) }
                 }
-            }.value
+            }
+            // a detached task doesn't hear this one being cancelled: pass it on, so the job stops when iOS says stop
+            let withClips = try await withTaskCancellationHandler { try await clips.value } onCancel: { clips.cancel() }
+            try Task.checkCancellation()
             let night = try JSONDecoder().decode(Night.self, from: JSONEncoder().encode(withClips))
             savePhoneNight(night)
             error = nil
@@ -236,7 +243,7 @@ extension Store {
             return true
         } catch is CancellationError {
             JobLog.write("cancelled at \(job?.stage ?? "?")")
-            error = "iOS stopped the analysis before it finished (the phone may have been too busy or too warm). Tap it again to pick up where it left off: downloaded files are kept."
+            error = "iOS stopped the analysis before it finished (the phone may have been too busy or too warm). Tap it again to pick up where it left off: the download and the files already listened to are kept."
             Self.notify(title: "Last night's report didn't finish", body: "Open Night Owl and tap I'm up to pick up where it left off.")
             return false
         } catch {
@@ -354,9 +361,16 @@ enum ContinuedJob {
     /// Runs work inside a BGContinuedProcessingTask and returns true once it has
     /// finished (well or not). Returns false without running it if the system
     /// won't start one right now; then run it in the foreground instead.
+    ///
+    /// iOS can end the task early ("expired": it decided so, or you stopped it
+    /// from its progress banner). With the app on screen the work doesn't need
+    /// the task, so it is handed back and the work carries on in the foreground
+    /// (leftInForeground is called). Otherwise the work is cancelled, and the
+    /// task is only reported finished once the work has really stopped.
     @MainActor
     static func run(title: String, subtitle: String,
-                    work: @escaping @MainActor (_ report: @escaping @MainActor (String, Double) -> Void) async -> Bool) async -> Bool {
+                    work: @escaping @MainActor (_ report: @escaping @MainActor (String, Double) -> Void) async -> Bool,
+                    leftInForeground: @escaping @MainActor () -> Void = {}) async -> Bool {
         // a fresh identifier each time: each may be registered only once
         let id = "\(prefix).\(UUID().uuidString.prefix(8))"
         return await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
@@ -368,15 +382,31 @@ enum ContinuedJob {
                 JobLog.write("started \(id)")
                 lastRefusal = nil
                 task.progress.totalUnitCount = 1000
+                @MainActor final class Handed { var back = false }     // the task was given back to iOS early
+                let handed = Handed()
                 let running = Task { @MainActor in
                     let ok = await work { stage, overall in
+                        guard !handed.back else { return }
                         task.updateTitle(title, subtitle: stage)
                         task.progress.completedUnitCount = Int64(min(max(overall, 0), 1) * 1000)
                     }
-                    task.setTaskCompleted(success: ok)
+                    if !handed.back { task.setTaskCompleted(success: ok) }
                     done.resume(returning: true)
                 }
-                task.expirationHandler = { JobLog.write("expired"); running.cancel() }
+                task.expirationHandler = {
+                    Task { @MainActor in
+                        guard !handed.back else { return }
+                        if UIApplication.shared.applicationState == .active {
+                            JobLog.write("expired with the app open: carrying on in the foreground")
+                            handed.back = true
+                            task.setTaskCompleted(success: false)
+                            leftInForeground()
+                        } else {
+                            JobLog.write("expired")
+                            running.cancel()
+                        }
+                    }
+                }
             }
             guard registered else {
                 lastRefusal = "couldn't register \(id)"

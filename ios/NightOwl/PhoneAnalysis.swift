@@ -17,6 +17,7 @@ extension Store {
         var started = Date.now
         var lastProgress = Date.now   // for "no progress for a while"
         var inBackground = false      // running as a continued-processing task (survives a locked screen)
+        var onScreen = false          // full speed with the app open; leaving the app hands it to a background task
         static let steps = 4          // stop + download, find hums, listen, clips
     }
 
@@ -147,7 +148,11 @@ extension Store {
             job = nil
             Remote.flushNow("job ended")
         }
-        if #available(iOS 26, *), allowBackground,
+        // With the app on screen, run at full speed outside any background task;
+        // leaving the app hands the rest to one (see runOnScreen).
+        if #available(iOS 26, *), allowBackground, UIApplication.shared.applicationState == .active {
+            if await runOnScreen(stopFirst: stopFirst) { return }
+        } else if #available(iOS 26, *), allowBackground,
            await ContinuedJob.run(title: "Night Owl", subtitle: job?.stage ?? "", work: { report in
                self.job?.inBackground = true
                return await self.runCancellable(stopFirst: stopFirst, report: report)
@@ -170,6 +175,57 @@ extension Store {
         }
         defer { endBackground() }
         _ = await runCancellable(stopFirst: stopFirst) { _, _ in }
+    }
+
+    /// iOS runs work inside a continued-processing task far slower than the same
+    /// work in a foreground app: ~9 s a file for YAMNet instead of ~1.3, a night
+    /// in ~6-8 min instead of ~1.5, whatever the task priority or compute units
+    /// (2026-12-01, iPhone 17, measured with owl-phone). So the job runs on
+    /// screen at full speed, and only when the app is about to leave the screen
+    /// is a background task started, while iOS still counts the app as in front,
+    /// to carry on from the checkpoints (at most one file is redone).
+    /// Returns false if iOS refused the background task: the caller then runs
+    /// it the foreground-only way, which resumes from the same checkpoints.
+    @available(iOS 26, *)
+    @MainActor
+    private func runOnScreen(stopFirst: Bool) async -> Bool {
+        job?.onScreen = true
+        let fast = Task { @MainActor in await self.runCancellable(stopFirst: stopFirst) { _, _ in } }
+        let leaving: Bool = await withCheckedContinuation { done in
+            final class Once { var fired = false; var observer: NSObjectProtocol? }
+            let once = Once()
+            func finish(_ left: Bool) {
+                guard !once.fired else { return }
+                once.fired = true
+                if let o = once.observer { NotificationCenter.default.removeObserver(o) }
+                done.resume(returning: left)
+            }
+            once.observer = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
+                                                                   object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { finish(true) }
+            }
+            Task { @MainActor in _ = await fast.value; finish(false) }
+        }
+        if !leaving { return true }
+
+        Log.event("job.handoff", Telemetry.env())
+        handingOff = true
+        fast.cancel()
+        let ran = await ContinuedJob.run(title: "Night Owl", subtitle: job?.stage ?? "", work: { report in
+            _ = await fast.value                       // the on-screen run has let go
+            self.handingOff = false
+            self.job?.onScreen = false
+            self.job?.inBackground = true
+            return await self.runCancellable(stopFirst: stopFirst, report: report)
+        }, leftInForeground: {
+            self.job?.inBackground = false
+        })
+        if ran { return true }
+        _ = await fast.value
+        handingOff = false
+        job?.onScreen = false
+        Log.event("job.handoff.refused", ["why": ContinuedJob.lastRefusal ?? "?"])
+        return false
     }
 
     /// The job as a task of its own, so the Mac can cancel it (owl-phone send cancel).
@@ -283,6 +339,10 @@ extension Store {
                             + (night.gasps.isEmpty ? "" : " · \(night.gasps.count) possible gasp\(night.gasps.count > 1 ? "s" : "")"),
                         night: night.dir)
             return true
+        } catch is CancellationError where handingOff {
+            JobLog.write("handed to a background task at \(job?.stage ?? "?")")
+            Log.event("job.handedoff", ["stage": job?.stage ?? "?"])
+            return false
         } catch is CancellationError {
             JobLog.write("cancelled at \(job?.stage ?? "?")")
             Log.event("job.cancelled", ["stage": job?.stage ?? "?"].merging(Telemetry.env()) { a, _ in a })

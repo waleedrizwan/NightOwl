@@ -77,11 +77,12 @@ struct JobCard: View {
                     .font(.caption).foregroundStyle(Theme.muted).monospacedDigit()
                 if idle >= 45 {
                     Text("Nothing has moved for \(Self.clock(idle)). "
-                         + (job.inBackground ? "iOS may be holding it back; it should pick up again."
+                         + (job.inBackground || job.onScreen ? "iOS may be holding it back; it should pick up again."
                                              : "iOS pauses it when Night Owl isn't on screen. Keep the app open."))
                         .font(.caption).foregroundStyle(Theme.amber)
                 }
-                Text(job.inBackground ? "You can lock your phone or switch apps; it keeps going."
+                Text(job.onScreen ? "Fastest with Night Owl open (about 2 minutes). If you lock your phone or switch apps, it keeps going, more slowly."
+                     : job.inBackground ? "You can lock your phone or switch apps; it keeps going."
                                       : "Keep Night Owl open until this finishes. Locking the phone or switching apps pauses it.")
                     .font(.caption2).foregroundStyle(Theme.muted)
                 if !job.inBackground, #available(iOS 26, *), let why = ContinuedJob.lastRefusal {

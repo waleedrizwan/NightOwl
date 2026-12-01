@@ -64,6 +64,7 @@ final class Store {
     var openNight: String?            // set by a notification tap or a finished analysis
     var job: Job?                     // analysis on this iPhone in progress (PhoneAnalysis.swift)
     @ObservationIgnored var jobTask: Task<Bool, Never>?   // the job itself, to cancel it from the Mac (Telemetry.swift)
+    @ObservationIgnored var handingOff = false             // the on-screen run is stopping for the background task to carry on
     var piStatus: PiClient.Status?    // the Pi's own word on recording and its schedule (nil: unknown)
     var piToken: String? = Keychain.get("token") {
         didSet { Keychain.set("token", piToken) }

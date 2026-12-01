@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""See and steer the Night Owl iPhone app from the Mac.
+
+The app uploads its event log to the Pi and polls the Pi for commands
+(ios/NightOwl/Telemetry.swift, recorder/serve.py); this talks to the Pi over
+ssh, so it needs no token. Install/launch/pull go to the phone directly
+(xcrun devicectl, over USB or the network).
+
+    owl-phone logs [-n 50] [-f] [--kind job,hum] [--json]   the app's events
+    owl-phone send CMD [key=value ...] [--no-wait]        run a command in the app; prints its answer
+    owl-phone diag                                       = send diag
+    owl-phone commands                                   the last commands and their answers
+    owl-phone launch [ARGS ...]                          open the app on the phone (it must be unlocked)
+    owl-phone install [--debug]                          build (Release) and install the app, then launch it
+    owl-phone pull [DEST]                                copy the app's logs and job log off the phone
+
+Commands the app knows: owl-phone send help
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOST = os.environ.get("OWL_HOST", "nightowl")
+BUNDLE = "com.waleedrizwan.NightOwl"
+REPO = Path(__file__).resolve().parent.parent
+LOG = "~/nightowl/phone/log.jsonl"
+
+
+def ssh(cmd: str, check=True, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(["ssh", "-o", "ConnectTimeout=10", HOST, cmd], text=True, capture_output=True, check=check, **kw)
+
+
+def pi_api(method: str, path: str, body: dict | None = None) -> dict:
+    """The Pi's own API, called on the Pi itself with its token (never leaves the Pi)."""
+    data = f"-d {shlex.quote(json.dumps(body))}" if body is not None else ""
+    r = ssh(f'curl -s -X {method} -H "Authorization: Bearer $(cat ~/nightowl/server.token)" '
+            f'-H "Content-Type: application/json" {data} localhost:8642/{path}')
+    return json.loads(r.stdout)
+
+
+def device() -> str:
+    if os.environ.get("OWL_PHONE"):
+        return os.environ["OWL_PHONE"]
+    out = Path(os.environ.get("TMPDIR", "/tmp")) / "owl-phone-devices.json"
+    subprocess.run(["xcrun", "devicectl", "list", "devices", "--json-output", str(out)], capture_output=True)
+    devs = [d for d in json.loads(out.read_text())["result"]["devices"]
+            if d.get("hardwareProperties", {}).get("reality") == "physical"
+            and d.get("hardwareProperties", {}).get("platform") == "iOS"]
+    if not devs:
+        sys.exit("no paired iPhone found (xcrun devicectl list devices)")
+    return devs[0]["hardwareProperties"]["udid"]
+
+
+# ---------- logs
+
+def fmt(e: dict) -> str:
+    t = e.get("t", "")[11:23]
+    kind = e.get("kind", "?")
+    skip = {"t", "kind", "launch", "seq", "rx", "from", "th", "lp"}
+    rest = " ".join(f"{k}={json.dumps(v) if isinstance(v, (dict, list)) else v}" for k, v in sorted(e.items()) if k not in skip)
+    flags = []
+    if e.get("th") not in (None, "nominal"):
+        flags.append(f"HOT:{e['th']}")
+    if e.get("lp"):
+        flags.append("LOWPOWER")
+    return f"{t} {e.get('launch', '')[:6]} {kind:<18} {' '.join(flags) + ' ' if flags else ''}{rest}"
+
+
+def logs(args: list[str]):
+    n, follow, kinds, raw = 50, False, None, False
+    it = iter(args)
+    for a in it:
+        if a == "-n":
+            n = int(next(it))
+        elif a == "-f":
+            follow = True
+        elif a == "--kind":
+            kinds = next(it).split(",")
+        elif a == "--json":
+            raw = True
+    cmd = f"touch {LOG}; tail -n {n} {'-F ' if follow else ''}{LOG}"
+    p = subprocess.Popen(["ssh", HOST, cmd], stdout=subprocess.PIPE, text=True)
+    try:
+        for line in p.stdout:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                print(line, end="")
+                continue
+            if kinds and not any(e.get("kind", "").startswith(k) for k in kinds):
+                continue
+            print(line, end="") if raw else print(fmt(e), flush=True)
+    except KeyboardInterrupt:
+        p.terminate()
+
+
+# ---------- commands
+
+def parse_kv(args: list[str]) -> dict:
+    out = {}
+    for a in args:
+        k, _, v = a.partition("=")
+        try:
+            out[k] = json.loads(v)
+        except ValueError:
+            out[k] = v
+    return out
+
+
+def send(args: list[str]):
+    if not args:
+        sys.exit("usage: owl-phone send CMD [key=value ...] [--no-wait]")
+    wait = "--no-wait" not in args
+    args = [a for a in args if a != "--no-wait"]
+    c = pi_api("POST", "commands", {"cmd": args[0], "args": parse_kv(args[1:])})
+    print(f"queued {c['cmd']} as {c['id']}", file=sys.stderr)
+    if not wait:
+        return
+    deadline, seen = time.time() + float(os.environ.get("OWL_WAIT", "60")), False
+    while time.time() < deadline:
+        for x in pi_api("GET", "commands?all=1")["commands"]:
+            if x["id"] != c["id"]:
+                continue
+            if x.get("seen") and not seen:
+                seen = True
+                print("the app picked it up", file=sys.stderr)
+            if x.get("done"):
+                r = x.get("result")
+                print(json.dumps(r, indent=2) if not isinstance(r, str) else r)
+                sys.exit(0 if x.get("ok") else 1)
+        time.sleep(1.5)
+    sys.exit("no answer yet: " + ("the app saw it and is still working" if seen else
+             "the app isn't running or can't reach the Pi (try: owl-phone launch)"))
+
+
+def commands(_args):
+    for c in pi_api("GET", "commands?all=1")["commands"][-20:]:
+        when = time.strftime("%H:%M:%S", time.localtime(c["created"]))
+        state = "pending" if not c.get("done") else ("ok" if c.get("ok") else "FAILED")
+        res = c.get("result")
+        res = res if isinstance(res, str) else json.dumps(res)
+        print(f"{when} {c['id']} {c['cmd']} {json.dumps(c.get('args') or {})} {state} {(res or '')[:150]}")
+
+
+# ---------- the phone itself
+
+def launch(args: list[str]):
+    r = subprocess.run(["xcrun", "devicectl", "device", "process", "launch", "--device", device(),
+                        "--terminate-existing", BUNDLE, *args], text=True, capture_output=True)
+    print((r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else "launched")
+    sys.exit(r.returncode)
+
+
+def install(args: list[str]):
+    config = "Debug" if "--debug" in args else "Release"
+    dev = device()
+    ios = REPO / "ios"
+    subprocess.run(["xcodegen", "generate", "--quiet"], cwd=ios, check=True)
+    b = subprocess.run(["xcodebuild", "-project", "NightOwl.xcodeproj", "-scheme", "NightOwl", "-configuration", config,
+                        "-destination", f"id={dev}", "-derivedDataPath", "build", "-allowProvisioningUpdates", "build"],
+                       cwd=ios, text=True, capture_output=True)
+    if b.returncode:
+        print("\n".join(l for l in b.stdout.splitlines() if "error:" in l) or b.stdout[-3000:])
+        sys.exit("build failed")
+    app = ios / "build" / "Build" / "Products" / f"{config}-iphoneos" / "NightOwl.app"
+    subprocess.run(["xcrun", "devicectl", "device", "install", "app", "--device", dev, str(app)], check=True)
+    print(f"installed {config} build")
+    launch([])
+
+
+def pull(args: list[str]):
+    dest = Path(args[0] if args else Path(os.environ.get("OWL_DATA", Path.home() / "NightOwl")) / "phone-logs").resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    dev = device()
+    for src in ("Library/Application Support/logs", "Library/Application Support/job-log.txt"):
+        r = subprocess.run(["xcrun", "devicectl", "device", "copy", "from", "--device", dev, "--domain-type",
+                            "appDataContainer", "--domain-identifier", BUNDLE, "--source", src,
+                            "--destination", str(dest / Path(src).name)], text=True, capture_output=True)
+        print(("copied " if r.returncode == 0 else "couldn't copy ") + src)
+    print(dest)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    cmd, args = sys.argv[1], sys.argv[2:]
+    {"logs": logs, "send": send, "diag": lambda a: send(["diag", *a]), "commands": commands,
+     "launch": launch, "install": install, "pull": pull}.get(cmd, lambda a: sys.exit(f"unknown: {cmd}\n{__doc__}"))(args)
+
+
+if __name__ == "__main__":
+    main()

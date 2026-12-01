@@ -28,3 +28,6 @@ for night in $(ssh "$HOST" 'ls -1 nights'); do
     echo "Keeping $night on the Pi (copy on this Mac doesn't match)"
   fi
 done
+
+# What is still on the Pi, for archive.sh: it leaves those nights as WAV.
+ssh "$HOST" 'ls -1 nights' > "$DATA/.on-pi.tmp" && mv "$DATA/.on-pi.tmp" "$DATA/.on-pi"

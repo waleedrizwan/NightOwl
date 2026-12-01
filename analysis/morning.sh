@@ -35,3 +35,5 @@ fi
 "$HERE/.venv/bin/python" "$HERE/dashboard.py"
 "$HERE/.venv/bin/python" "$HERE/publish.py"
 "$HERE/.venv/bin/python" "$HERE/notify.py"
+# Last, and never fatal: shrink finished nights to FLAC (archive.sh).
+"$HERE/archive.sh" || echo "archive failed; recordings left as they were"

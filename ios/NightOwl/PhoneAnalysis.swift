@@ -257,6 +257,7 @@ extension Store {
             let clips = Task.detached(priority: .userInitiated) {
                 try Clips.write(result, into: Self.phoneClipsRoot.appendingPathComponent(listing.night),
                                 prefix: "\(Self.phoneClipsPrefix)\(listing.night)/") { f in
+                    Log.event("clip", ["f": (f * 1000).rounded() / 1000, "memMB": Telemetry.memoryMB()])
                     Task { @MainActor in set(4, "Making clips to listen to", overall: 0.90 + 0.10 * f) }
                 }
             }

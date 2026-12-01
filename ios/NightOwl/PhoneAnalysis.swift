@@ -1,3 +1,4 @@
+import CoreML
 import BackgroundTasks
 import Foundation
 import NightOwlAnalysis
@@ -133,7 +134,7 @@ extension Store {
     /// or another app open, with the system's own progress UI; otherwise (or if
     /// the system won't start one) it runs here and needs the app kept open.
     @MainActor
-    func analyzeOnPhone(stopFirst: Bool) async {
+    func analyzeOnPhone(stopFirst: Bool, allowBackground: Bool = true) async {
         guard pi != nil, job == nil else {
             Log.event("job.not.started", ["hasPi": pi != nil, "busy": job != nil])
             return
@@ -146,7 +147,7 @@ extension Store {
             job = nil
             Remote.flushNow("job ended")
         }
-        if #available(iOS 26, *),
+        if #available(iOS 26, *), allowBackground,
            await ContinuedJob.run(title: "Night Owl", subtitle: job?.stage ?? "", work: { report in
                self.job?.inBackground = true
                return await self.runCancellable(stopFirst: stopFirst, report: report)
@@ -174,6 +175,7 @@ extension Store {
     /// The job as a task of its own, so the Mac can cancel it (owl-phone send cancel).
     @MainActor
     private func runCancellable(stopFirst: Bool, report: @escaping @MainActor (String, Double) -> Void) async -> Bool {
+        Log.event("job.priority", ["priority": "\(Task.currentPriority)", "qos": Telemetry.qos()])
         let t = Task { @MainActor in await self.runJob(stopFirst: stopFirst, report: report) }
         jobTask = t
         defer { jobTask = nil }
@@ -246,7 +248,9 @@ extension Store {
             // CPU only: the GPU isn't available to background work without a special
             // entitlement, and it only saved ~5 s a night (benchmark, iPhone 17)
             // per-file results are kept beside the audio, so a run iOS cuts short resumes at the file it was on
-            let result = try await Analyzer(workers: 2, computeUnits: .cpuOnly)
+            let units = Self.computeUnits
+            Log.event("analyze.units", ["units": "\(units.rawValue)"])
+            let result = try await Analyzer(workers: 2, computeUnits: units)
                 .analyze(night: dir, checkpoints: dir.appendingPathComponent(".analysis"),
                          progress: { stage, f in
                              Task { @MainActor in set(f < 0.15 ? 2 : 3, stage, overall: 0.30 + 0.60 * f) }
@@ -321,6 +325,12 @@ extension Store {
         where d.lastPathComponent != night {
             try? fm.removeItem(at: d)
         }
+    }
+
+    /// Where YAMNet runs (MLComputeUnits raw value in UserDefaults "computeUnits",
+    /// settable from the Mac: owl-phone send defaults op=set key=computeUnits value=N).
+    static var computeUnits: MLComputeUnits {
+        (UserDefaults.standard.object(forKey: "computeUnits") as? Int).flatMap(MLComputeUnits.init(rawValue:)) ?? .cpuOnly
     }
 
     /// The Pi names night folders by its local date (America/Toronto).

@@ -198,6 +198,18 @@ enum Telemetry {
         return out
     }
 
+    /// The calling thread's QoS class, as the scheduler sees it.
+    static func qos() -> String {
+        switch qos_class_self() {
+        case QOS_CLASS_USER_INTERACTIVE: "userInteractive"
+        case QOS_CLASS_USER_INITIATED: "userInitiated"
+        case QOS_CLASS_DEFAULT: "default"
+        case QOS_CLASS_UTILITY: "utility"
+        case QOS_CLASS_BACKGROUND: "background"
+        default: "unspecified"
+        }
+    }
+
     static func memoryMB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -348,13 +360,13 @@ enum Remote {
     static let help: [String: String] = [
         "ping": "answers pong",
         "diag": "app, phone, job, settings and cached files",
-        "analyze": "run \"I'm up\" now; stop=true also stops the Pi's recording first",
+        "analyze": "run \"I'm up\" now; stop=true also stops the Pi's recording first; background=false: no iOS background task (app must stay open)",
         "cancel": "stop the running analysis",
         "refresh": "re-read nights.json and the Pi's status",
         "start-recording": "the Pi records now (until=HH:MM, else the scheduled end)",
         "schedule": "auto=true start=HH:MM end=HH:MM",
         "clear": "what=checkpoints|audio|phone-night [night=YYYY-MM-DD]",
-        "bench": "time the analysis of the cached night's first files: files=2 units=cpu|all",
+        "bench": "time the analysis of the cached night's first files: files=2 units=cpu|all priority=background|utility|medium|high",
         "defaults": "op=get|set|remove key=… value=…",
         "ls": "path=… (inside the app's container)",
         "cat": "path=… [bytes=65536] (the end of a file)",
@@ -377,8 +389,9 @@ enum Remote {
             guard store.pi != nil else { return (false, "no Pi set up") }
             guard store.job == nil else { return (false, "already running: \(store.job!.stage)") }
             let stop = bool(a["stop"])
-            Task { @MainActor in await store.analyzeOnPhone(stopFirst: stop) }
-            return (true, "started (stopFirst=\(stop)); follow it with: owl-phone logs -f")
+            let bg = a["background"].map(bool) ?? true
+            Task { @MainActor in await store.analyzeOnPhone(stopFirst: stop, allowBackground: bg) }
+            return (true, "started (stopFirst=\(stop), background task=\(bg)); follow it with: owl-phone logs -f")
         case "cancel":
             return store.cancelJob() ? (true, "cancelling") : (false, "nothing running")
         case "refresh":
@@ -396,7 +409,14 @@ enum Remote {
         case "clear":
             return clear(a)
         case "bench":
-            return await bench(files: int(a["files"]) ?? 2, allUnits: (a["units"] as? String) == "all")
+            let prio: TaskPriority? = switch (a["priority"] as? String)?.lowercased() {
+            case "background": .background
+            case "utility", "low": .utility
+            case "medium": .medium
+            case "userinitiated", "high": .userInitiated
+            default: nil
+            }
+            return await bench(files: int(a["files"]) ?? 2, allUnits: (a["units"] as? String) == "all", priority: prio)
         case "defaults":
             let d = UserDefaults.standard
             guard let key = a["key"] as? String else {
@@ -492,7 +512,7 @@ enum Remote {
 
     /// The real analysis of the cached night's first few files, from scratch, timed
     /// file by file: how fast this phone is right now (heat, Low Power Mode).
-    private static func bench(files n: Int, allUnits: Bool) async -> (Bool, Any) {
+    private static func bench(files n: Int, allUnits: Bool, priority: TaskPriority?) async -> (Bool, Any) {
         let fm = FileManager.default
         guard let night = ((try? fm.contentsOfDirectory(at: Store.audioRoot, includingPropertiesForKeys: nil)) ?? [])
             .sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).last else { return (false, "no night cached") }
@@ -502,11 +522,14 @@ enum Remote {
         defer { try? fm.removeItem(at: dir) }
         for w in wavs { try? fm.linkItem(at: night.appendingPathComponent(w), to: dir.appendingPathComponent(w)) }
         let before = Telemetry.env()
-        Log.event("bench.start", ["night": night.lastPathComponent, "files": wavs.count, "units": allUnits ? "all" : "cpu"])
         let t0 = Date()
         do {
-            let r = try await Analyzer(workers: 2, computeUnits: allUnits ? .all : .cpuOnly)
-                .analyze(night: dir, trace: { ev, f in Log.event("bench." + ev, f) })
+            let r = try await Task.detached(priority: priority) {
+                Log.event("bench.start", ["night": night.lastPathComponent, "files": wavs.count, "units": allUnits ? "all" : "cpu",
+                                          "priority": "\(Task.currentPriority)", "qos": Telemetry.qos()])
+                return try await Analyzer(workers: 2, computeUnits: allUnits ? .all : .cpuOnly)
+                    .analyze(night: dir, trace: { ev, f in Log.event("bench." + ev, f) })
+            }.value
             let sec = Date.now.timeIntervalSince(t0)
             let out: [String: Any] = ["files": wavs.count, "sec": sec, "secPerFile": sec / Double(wavs.count),
                                       "frames": r.frames.count, "before": before, "after": Telemetry.env()]

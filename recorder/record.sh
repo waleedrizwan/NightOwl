@@ -22,7 +22,7 @@ set -u
 # timezone (changing that needs sudo; this does not).
 export TZ="${OWL_TZ:-America/Toronto}"
 
-DEVICE="${OWL_DEVICE:-plughw:CARD=Device,DEV=0}"
+DEVICE="${OWL_DEVICE:-plughw:CARD=Microphones,DEV=0}"
 CHUNK_SECS="${OWL_CHUNK_SECS:-600}"
 ROOT="${OWL_ROOT:-$HOME/nights}"
 LOG="${OWL_LOG:-$HOME/nightowl/record.log}"

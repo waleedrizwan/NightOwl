@@ -63,7 +63,7 @@ def recording() -> bool:
 
 def mic() -> bool:
     """Is record.sh's mic plugged in? ALSA lists each card under /proc/asound by its id."""
-    card = re.search(r"CARD=([^,]+)", os.environ.get("OWL_DEVICE", "plughw:CARD=Device,DEV=0"))
+    card = re.search(r"CARD=([^,]+)", os.environ.get("OWL_DEVICE", "plughw:CARD=Microphones,DEV=0"))
     return card is None or Path("/proc/asound", card.group(1)).exists()
 
 

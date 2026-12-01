@@ -34,12 +34,12 @@ On the Pi:
 arecord -l
 ```
 
-Most USB mics show up as `card 1: Device`, which matches the default `OWL_DEVICE=plughw:CARD=Device,DEV=0`. If yours is named differently, use `plughw:CARD=<name>,DEV=0`.
+The Blue Yeti shows up as `card 1: Microphones [Blue Microphones]`, which matches the default `OWL_DEVICE=plughw:CARD=Microphones,DEV=0`. Other USB mics often show up as `card 1: Device`; for those, or any other name, use `plughw:CARD=<name>,DEV=0`.
 
 A 5-second test recording:
 
 ```sh
-arecord -D plughw:CARD=Device,DEV=0 -f S16_LE -c 1 -r 16000 -d 5 test.wav
+arecord -D plughw:CARD=Microphones,DEV=0 -f S16_LE -c 1 -r 16000 -d 5 test.wav
 ```
 
 ## 3. Install the recorder

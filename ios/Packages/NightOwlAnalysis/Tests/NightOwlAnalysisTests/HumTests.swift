@@ -81,4 +81,13 @@ final class DenoiseTests: XCTestCase {
         for i in y.indices { let d = Double(y[i] - expected[i]); err += d * d; sig += Double(expected[i] * expected[i]) }
         XCTAssertLessThan((err / sig).squareRoot(), 0.01, "difference, as a share of the expected RMS")
     }
+
+    /// A loud clip is turned up to the target; a faint one only by the 52 dB cap.
+    func testBoostIsCapped() {
+        let loud: [Float] = (0..<16_000).map { Float(sin(Double($0) * 0.1)) * 0.05 }
+        XCTAssertEqual(Denoise.boost(loud).map(abs).max()!, 0.5, accuracy: 0.001)
+        let faint = loud.map { $0 * 0.0001 }            // would need +80 dB to reach the target
+        let y = Denoise.boost(faint)
+        XCTAssertEqual(20 * log10(y.map(abs).max()! / faint.map(abs).max()!), 52, accuracy: 0.01)
+    }
 }

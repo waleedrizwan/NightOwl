@@ -112,15 +112,20 @@ public enum Denoise {
         }
     }
 
-    /// Turn up for listening: the 99.9th-percentile sample to target.
-    public static func boost(_ x: [Float], target: Float = 0.5) -> [Float] {
+    /// A typical bout is turned up ~46 dB (2026-11-30 and 12-01). A clip with no
+    /// loud snore would otherwise be turned up until its hiss is as loud as one;
+    /// the cap lets a faint bout play faint instead (denoise.py BOOST_MAX_DB).
+    public static let boostMaxDb: Float = 52
+
+    /// Turn up for listening: the 99.9th-percentile sample to target, by at most maxGainDb.
+    public static func boost(_ x: [Float], target: Float = 0.5, maxGainDb: Float = boostMaxDb) -> [Float] {
         guard !x.isEmpty else { return x }
         var a = x.map(abs)
         vDSP_vsort(&a, vDSP_Length(a.count), 1)
         let pos = 0.999 * Double(a.count - 1)
         let lo = Int(pos), frac = Float(pos - Double(lo))
         let ref = lo + 1 < a.count ? a[lo] + frac * (a[lo + 1] - a[lo]) : a[lo]
-        return ref > 0 ? vDSP.multiply(target / ref, x) : x
+        return ref > 0 ? vDSP.multiply(min(target / ref, pow(10, maxGainDb / 20)), x) : x
     }
 
     /// The STFT frames of (x − mean), padded like denoise.py's _stft:

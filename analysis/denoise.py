@@ -213,10 +213,16 @@ def noise_profile(x: np.ndarray) -> np.ndarray:
     return np.percentile(np.abs(_stft(x - np.mean(x))), NOISE_PERCENTILE, axis=0)
 
 
-def boost(x: np.ndarray, target_peak: float = 0.5) -> np.ndarray:
-    """Turn up for listening: 99.9th-percentile sample to target_peak."""
+# A typical bout is turned up ~46 dB (2026-11-30 and 12-01). A clip with no loud
+# snore would otherwise be turned up until its hiss is as loud as one; the cap
+# lets a faint bout play faint instead.
+BOOST_MAX_DB = 52.0
+
+
+def boost(x: np.ndarray, target_peak: float = 0.5, max_gain_db: float = BOOST_MAX_DB) -> np.ndarray:
+    """Turn up for listening: 99.9th-percentile sample to target_peak, by at most max_gain_db."""
     ref = np.percentile(np.abs(x), 99.9)
-    return x * (target_peak / ref) if ref > 0 else x
+    return x * min(target_peak / ref, 10 ** (max_gain_db / 20)) if ref > 0 else x
 
 
 def read_wav(path: str) -> tuple[np.ndarray, int]:
